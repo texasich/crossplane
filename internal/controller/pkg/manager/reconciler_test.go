@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
@@ -325,10 +326,11 @@ func TestReconcile(t *testing.T) {
 					log:        testLog,
 					record:     event.NewNopRecorder(),
 					conditions: conditions.ObservedGenerationPropagationManager{},
+					pollInterval: 7 * time.Minute,
 				},
 			},
 			want: want{
-				r: reconcile.Result{RequeueAfter: pullWait},
+				r: reconcile.Result{RequeueAfter: 7 * time.Minute},
 			},
 		},
 		"SuccessfulNoExistingRevisionsManualActivate": {
@@ -981,6 +983,54 @@ func TestReconcile(t *testing.T) {
 
 			if diff := cmp.Diff(tc.want.r, got, test.EquateErrors()); diff != "" {
 				t.Errorf("\n%s\nr.Reconcile(...): -want, +got:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}
+
+func TestPullBasedRequeue(t *testing.T) {
+	pullAlways := corev1.PullAlways
+	pullIfNotPresent := corev1.PullIfNotPresent
+
+	type args struct {
+		pollInterval time.Duration
+		policy       *corev1.PullPolicy
+	}
+	type want struct {
+		r reconcile.Result
+	}
+	cases := map[string]struct {
+		reason string
+		args   args
+		want   want
+	}{
+		"PullAlwaysHonorsConfiguredInterval": {
+			reason: "When pull policy is Always, the requeue interval should match the configured pollInterval.",
+			args:   args{pollInterval: 5 * time.Minute, policy: &pullAlways},
+			want:   want{r: reconcile.Result{RequeueAfter: 5 * time.Minute}},
+		},
+		"PullAlwaysWithDefaultInterval": {
+			reason: "When pull policy is Always and no override is set, the default pollInterval is used.",
+			args:   args{pollInterval: defaultPollInterval, policy: &pullAlways},
+			want:   want{r: reconcile.Result{RequeueAfter: defaultPollInterval}},
+		},
+		"PullIfNotPresentDoesNotRequeue": {
+			reason: "When pull policy is not Always, no requeue is scheduled regardless of pollInterval.",
+			args:   args{pollInterval: 5 * time.Minute, policy: &pullIfNotPresent},
+			want:   want{r: reconcile.Result{Requeue: false}},
+		},
+		"NilPolicyDoesNotRequeue": {
+			reason: "When pull policy is nil, no requeue is scheduled regardless of pollInterval.",
+			args:   args{pollInterval: 5 * time.Minute, policy: nil},
+			want:   want{r: reconcile.Result{Requeue: false}},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := &Reconciler{pollInterval: tc.args.pollInterval}
+			if diff := cmp.Diff(tc.want.r, r.pullBasedRequeue(tc.args.policy)); diff != "" {
+				t.Errorf("\n%s\nr.pullBasedRequeue(...): -want, +got:\n%s", tc.reason, diff)
 			}
 		})
 	}
